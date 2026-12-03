@@ -127,22 +127,22 @@ def derrubar_processos_existentes():
 
 
 def subir_docker_compose():
-    """Inicia ou reinicia a infraestrutura Docker Kafka/ZooKeeper."""
+    """Inicia ou reinicia o cluster Kafka (modo KRaft) via Docker Compose."""
     docker_file = BASE_DIR / "docker-compose.yml"
     if not docker_file.exists():
         log(f"Arquivo '{docker_file}' não encontrado!", "ERROR")
         sys.exit(1)
 
-    log("Subindo a infraestrutura Kafka/ZooKeeper via Docker Compose...")
+    log("Subindo o cluster Kafka (KRaft) via Docker Compose...")
     try:
-        res = subprocess.run(["docker", "compose", "up", "-d"], check=True, cwd=BASE_DIR, capture_output=True, text=True)
+        res = subprocess.run(["docker", "compose", "up", "-d", "--remove-orphans"], check=True, cwd=BASE_DIR, capture_output=True, text=True)
         if res.stdout:
             print(res.stdout)
         log("Contêineres Docker inicializados.", "SUCCESS")
     except subprocess.CalledProcessError:
         log("Falha ao executar 'docker compose up'. Tentando com 'docker-compose'...", "WARN")
         try:
-            res = subprocess.run(["docker-compose", "up", "-d"], check=True, cwd=BASE_DIR, capture_output=True, text=True)
+            res = subprocess.run(["docker-compose", "up", "-d", "--remove-orphans"], check=True, cwd=BASE_DIR, capture_output=True, text=True)
             if res.stdout:
                 print(res.stdout)
             log("Contêineres Docker inicializados.", "SUCCESS")
