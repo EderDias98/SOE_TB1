@@ -1,0 +1,58 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: streams-app
+  jackson:
+    # mesmo formato JSON dos eventos Kafka (tipo_evento, variacao_pct...) na API REST e no WebSocket
+    property-naming-strategy: SNAKE_CASE
+  kafka:
+    bootstrap-servers: localhost:9092,localhost:9093,localhost:9094
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+    consumer:
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      auto-offset-reset: latest
+    streams:
+      application-id: cripto-cep-streams
+      state-dir: ${java.io.tmpdir}/cripto-cep-streams
+      properties:
+        # tópicos internos (changelog e repartition) com a mesma replicação dos tópicos do projeto
+        replication.factor: 3
+        # cada evento afeta os stores e os tópicos de saída exatamente uma vez, mesmo com falhas
+        processing.guarantee: exactly_once_v2
+        commit.interval.ms: 1000
+        # tempo de evento = campo "timestamp" do payload
+        default.timestamp.extractor: br.ufes.soe.cripto.config.TimestampPayloadExtractor
+        default.key.serde: org.apache.kafka.common.serialization.Serdes$StringSerde
+        default.value.serde: org.apache.kafka.common.serialization.Serdes$StringSerde
+        # sem cache: cada atualização das agregações segue adiante na hora (é o que as regras CEP precisam)
+        statestore.cache.max.bytes: 0
+        # mensagem com JSON inválido é registrada no log e ignorada, sem derrubar a aplicação
+        default.deserialization.exception.handler: org.apache.kafka.streams.errors.LogAndContinueExceptionHandler
+
+# Parâmetros das regras (os demais têm valores padrão nas classes de topologia)
+app:
+  estresse:
+    limiar-spike-pct: 0.05
+    min-moedas: 2
+  contagio:
+    lider: BTCUSDT
+  pump-dump:
+    limiar-z: 2.5
+  divergencia:
+    moeda-a: BTCUSDT
+    moeda-b: ETHUSDT
+    limiar-pct: 0.05
+
+logging:
+  level:
+    org.apache.kafka: WARN
+    # avisos transitórios de "UNKNOWN_TOPIC_OR_PARTITION" enquanto o Streams cria os tópicos internos
+    org.apache.kafka.clients.NetworkClient: ERROR
+    org.apache.kafka.streams.KafkaStreams: INFO
+    # "Failed to change permissions": o Windows não tem permissões POSIX no state dir (inofensivo)
+    org.apache.kafka.streams.processor.internals.StateDirectory: OFF

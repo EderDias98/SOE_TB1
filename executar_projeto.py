@@ -1,10 +1,21 @@
+"""
+Orquestrador: sobe o cluster Kafka e os serviços do projeto com um único comando.
+
+    python executar_projeto.py               # etapa 2: produtor + streams-app (Kafka Streams) + front-end React
+    python executar_projeto.py --demo        # etapa 2 sem o produtor da Binance (para rodar testes/demo.py)
+    python executar_projeto.py --com-etapa1  # etapa 2 + consumidores e dashboards Streamlit da etapa 1
+    python executar_projeto.py --etapa1      # só a etapa 1 (comportamento original)
+"""
 import os
 import sys
 import time
+import shutil
 import socket
 import signal
+import argparse
 import threading
 import subprocess
+import urllib.request
 from pathlib import Path
 
 # Diretório raiz do projeto e arquivo de log
@@ -57,8 +68,8 @@ STREAMLIT_CMD = [PYTHON_EXEC, "-m", "streamlit", "run", "--server.headless", "tr
 # usaria cp1252 e quebraria ao imprimir emojis (o Consumidor 04 chegava a encerrar com erro).
 ENV_SUBPROCESSOS = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
 
-# Mapeamento dos serviços
-SERVICOS = [
+# Serviços da etapa 1 (Python): (nome, script, comando base)
+SERVICOS_ETAPA1 = [
     # 1. Processador de Eventos Compostos (Consumidor/Produtor Crítico)
     ("Processador de Eventos Compostos", "consumidor_e_produtor_01/processador_eventos_compostos.py", [PYTHON_EXEC]),
     
@@ -67,16 +78,25 @@ SERVICOS = [
     ("Consumidor 02 - Cruzamento de Médias", "consumidor_02/consumidor_cruzamento_medias.py", [PYTHON_EXEC]),
     ("Consumidor 03 - Z-Score", "consumidor_03/consumidor_z-score.py", [PYTHON_EXEC]),
     ("Consumidor 04 - Eventos Compostos", "consumidor_04/consumidor_eventos_compostos.py", [PYTHON_EXEC]),
-    
-    # 3. Produtor Principal de Cotações (Ingestão de Mercado)
-    ("Produtor Crypto", "produtor_01/produtor_crypto.py", [PYTHON_EXEC]),
 
-    # 4. Dashboards (Executados via Streamlit através da .venv)
+    # 3. Dashboards (Executados via Streamlit através da .venv)
     ("Dashboard Volatilidade", "consumidor_01/dashboard_volatilidade.py", STREAMLIT_CMD + ["--server.port", "8501"]),
     ("Dashboard Cruzamento Médias", "consumidor_02/dashboard_cruzamento_medias.py", STREAMLIT_CMD + ["--server.port", "8502"]),
     ("Dashboard Z-Score", "consumidor_03/dashboard_zscore.py", STREAMLIT_CMD + ["--server.port", "8503"]),
     ("Dashboard Crypto Geral", "consumidor_04/dashboard_crypto.py", STREAMLIT_CMD + ["--server.port", "8504"]),
 ]
+
+# Produtor principal de cotações (ingestão de mercado, usado pelas duas etapas)
+PRODUTOR = ("Produtor Crypto", "produtor_01/produtor_crypto.py", [PYTHON_EXEC])
+
+# Etapa 2
+STREAMS_DIR = BASE_DIR / "streams-app"
+FRONTEND_DIR = BASE_DIR / "frontend"
+URL_SAUDE = "http://localhost:8080/api/saude"
+NO_WINDOWS = os.name == "nt"
+
+# Serviços efetivamente usados nesta execução (definidos em main() a partir dos argumentos)
+SERVICOS = []
 
 # Lista para acompanhar os subprocessos ativos
 processos_ativos = []
@@ -195,38 +215,101 @@ def verificar_arquivos_existentes():
     log("Todos os scripts Python e Dashboards foram localizados com sucesso.", "SUCCESS")
 
 
-def iniciar_servicos():
-    """Inicia os consumidores, processadores, produtores e dashboards em subprocessos."""
-    log("Iniciando serviços da aplicação em segundo plano...")
+def iniciar_processo(nome, comando, diretorio_trabalho):
+    """Inicia um subprocesso e repassa a saída dele para o terminal e para o saida.txt."""
+    log(f"Iniciando: {nome}")
+    proc = subprocess.Popen(
+        comando,
+        cwd=diretorio_trabalho,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        encoding="utf-8",
+        errors="replace",
+        env=ENV_SUBPROCESSOS
+    )
+    processos_ativos.append((nome, proc))
 
-    for nome, rel_path, cmd_base in SERVICOS:
+    # Thread em segundo plano para ler logs do subprocesso e gravar no arquivo/terminal
+    t = threading.Thread(target=monitorar_saida_subprocesso, args=(proc,), daemon=True)
+    t.start()
+    return proc
+
+
+def iniciar_servicos(servicos):
+    """Inicia os scripts Python (consumidores, processadores, produtores e dashboards) em subprocessos."""
+    for nome, rel_path, cmd_base in servicos:
         caminho_script = BASE_DIR / rel_path
-        diretorio_trabalho = caminho_script.parent
-        
-        comando = cmd_base + [str(caminho_script)]
-
-        log(f"Iniciando: {nome} [{rel_path}]")
-        
-        proc = subprocess.Popen(
-            comando,
-            cwd=diretorio_trabalho,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            encoding="utf-8",
-            errors="replace",
-            env=ENV_SUBPROCESSOS
-        )
-        processos_ativos.append((nome, proc))
-
-        # Thread em segundo plano para ler logs do subprocesso e gravar no arquivo/terminal
-        t = threading.Thread(target=monitorar_saida_subprocesso, args=(proc,), daemon=True)
-        t.start()
-
+        iniciar_processo(f"{nome} [{rel_path}]", cmd_base + [str(caminho_script)], caminho_script.parent)
         time.sleep(1.5)
 
-    log("Todos os serviços foram disparados com sucesso!", "SUCCESS")
+
+# ------------------------------------------------------------------ etapa 2
+
+def localizar_java():
+    """java do JAVA_HOME, do PATH ou da instalação padrão do Temurin no Windows."""
+    candidatos = []
+    if os.environ.get("JAVA_HOME"):
+        candidatos.append(Path(os.environ["JAVA_HOME"]) / "bin" / ("java.exe" if NO_WINDOWS else "java"))
+    if shutil.which("java"):
+        candidatos.append(Path(shutil.which("java")))
+    if NO_WINDOWS:
+        candidatos += sorted(Path(os.environ.get("ProgramFiles", r"C:\Program Files"), "Eclipse Adoptium").glob("jdk-21*/bin/java.exe"))
+    for c in candidatos:
+        if c.exists():
+            return str(c)
+    log("Java 21 não encontrado. Instale um JDK 21 (ex.: Temurin) e tente novamente.", "ERROR")
+    sys.exit(1)
+
+
+def compilar_streams_app():
+    """Gera o jar do streams-app (o Maven só recompila o que mudou)."""
+    mvnw = STREAMS_DIR / ("mvnw.cmd" if NO_WINDOWS else "mvnw")
+    log("Compilando o streams-app (Kafka Streams) com o Maven Wrapper...")
+    env = dict(ENV_SUBPROCESSOS)
+    env.setdefault("JAVA_HOME", str(Path(localizar_java()).parent.parent))
+    res = subprocess.run([str(mvnw), "-q", "-B", "-DskipTests", "package"], cwd=STREAMS_DIR, env=env,
+                         capture_output=True, text=True, encoding="utf-8", errors="replace", shell=NO_WINDOWS)
+    if res.returncode != 0:
+        print(res.stdout[-4000:], res.stderr[-4000:])
+        log("Falha ao compilar o streams-app.", "ERROR")
+        sys.exit(1)
+    jars = sorted(STREAMS_DIR.glob("target/streams-app-*.jar"))
+    log(f"streams-app compilado: {jars[-1].name}", "SUCCESS")
+    return jars[-1]
+
+
+def aguardar_streams_app(timeout_segundos=120):
+    """Espera o Kafka Streams chegar ao estado RUNNING (GET /api/saude devolve 200)."""
+    log("Aguardando o Kafka Streams ficar RUNNING...")
+    inicio = time.time()
+    while time.time() - inicio < timeout_segundos:
+        try:
+            with urllib.request.urlopen(URL_SAUDE, timeout=2) as resposta:
+                if resposta.status == 200:
+                    log("Kafka Streams em execução (RUNNING).", "SUCCESS")
+                    return
+        except Exception:
+            pass
+        time.sleep(2)
+    log("O streams-app não ficou pronto a tempo; veja os logs acima.", "WARN")
+
+
+def iniciar_etapa2():
+    java = localizar_java()
+    jar = compilar_streams_app()
+    iniciar_processo("streams-app (Kafka Streams + API :8080)", [java, "-jar", str(jar)], STREAMS_DIR)
+    aguardar_streams_app()
+
+    npm = shutil.which("npm.cmd" if NO_WINDOWS else "npm")
+    if not npm:
+        log("npm não encontrado: o front-end não será iniciado (instale o Node.js).", "WARN")
+        return
+    if not (FRONTEND_DIR / "node_modules").exists():
+        log("Instalando dependências do front-end (npm install)...")
+        subprocess.run([npm, "install", "--no-audit", "--no-fund"], cwd=FRONTEND_DIR, check=True)
+    iniciar_processo("Front-end React (http://localhost:5173)", [npm, "run", "dev"], FRONTEND_DIR)
 
 
 def encerrar_tudo(signal_received=None, frame=None):
@@ -266,15 +349,39 @@ def main():
     print(f"📝 Registrando logs em tempo real em: {LOG_FILE}")
     print("=" * 70)
 
+    parser = argparse.ArgumentParser(description="Sobe o sistema de monitoramento cripto")
+    grupo = parser.add_mutually_exclusive_group()
+    grupo.add_argument("--etapa1", action="store_true", help="só a etapa 1 (consumidores Python + Streamlit)")
+    grupo.add_argument("--com-etapa1", action="store_true", help="etapa 2 + consumidores e dashboards da etapa 1")
+    parser.add_argument("--demo", action="store_true", help="não inicia o produtor da Binance (use testes/demo.py)")
+    args = parser.parse_args()
+
+    etapa2 = not args.etapa1
+    SERVICOS.clear()
+    if not etapa2 or args.com_etapa1:
+        SERVICOS.extend(SERVICOS_ETAPA1)
+    if not args.demo:
+        SERVICOS.append(PRODUTOR)
+
     verificar_docker_daemon()
     verificar_arquivos_existentes()
     derrubar_processos_existentes()
     subir_docker_compose()
     aguardar_brokers_kafka()
     configurar_topicos_kafka()
-    iniciar_servicos()
+
+    log("Iniciando serviços da aplicação em segundo plano...")
+    if etapa2:
+        # o streams-app sobe antes do produtor: as fontes do Kafka Streams começam do fim do tópico (latest)
+        iniciar_etapa2()
+    iniciar_servicos(SERVICOS)
+    log("Todos os serviços foram disparados com sucesso!", "SUCCESS")
 
     print("\n" + "=" * 70)
+    if etapa2:
+        log("Front-end: http://localhost:5173  |  API: http://localhost:8080/api/alertas", "SUCCESS")
+    if args.demo:
+        log("Modo demo: rode `python testes/demo.py estresse|pumpdump|divergencia|contagio`", "SUCCESS")
     log("SISTEMA EM EXECUÇÃO CONTINUA! Pressione Ctrl+C para encerrar tudo.", "SUCCESS")
     print("=" * 70 + "\n")
 

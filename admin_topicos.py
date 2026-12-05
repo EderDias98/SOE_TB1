@@ -31,6 +31,19 @@ TOPICOS = {
         'retention.ms': str(RETENCAO_DERIVADOS_MS),
         'min.insync.replicas': '2',
     },
+    # Etapa 2 (Kafka Streams, pasta streams-app/)
+    'eventos-crypto-spikes': {           # spikes individuais (entrada da situação A)
+        'retention.ms': str(RETENCAO_PRIMITIVOS_MS),
+        'min.insync.replicas': '2',
+    },
+    'eventos-crypto-alertas': {          # todos os alertas da etapa 2 (lidos pelo front-end)
+        'retention.ms': str(RETENCAO_DERIVADOS_MS),
+        'min.insync.replicas': '2',
+    },
+    'eventos-crypto-intervalos': {       # intervalos de volatilidade (álgebra de Allen)
+        'retention.ms': str(RETENCAO_DERIVADOS_MS),
+        'min.insync.replicas': '2',
+    },
 }
 
 

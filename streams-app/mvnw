@@ -1,0 +1,20 @@
+#!/usr/bin/env sh
+# Wrapper mínimo do Maven: baixa o Maven 3.9.11 do Maven Central na primeira execução
+# (em ~/.m2/wrapper/dists) e repassa os argumentos. Não precisa de Maven instalado.
+set -e
+MVN_VERSION=3.9.11
+MVN_DISTS="$HOME/.m2/wrapper/dists"
+MVN_HOME="$MVN_DISTS/apache-maven-$MVN_VERSION"
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+if [ ! -x "$MVN_HOME/bin/mvn" ]; then
+  echo "Baixando Maven $MVN_VERSION..."
+  mkdir -p "$MVN_DISTS"
+  TMP="$(mktemp -d)"
+  curl -fsSL -o "$TMP/maven.tar.gz" \
+    "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/$MVN_VERSION/apache-maven-$MVN_VERSION-bin.tar.gz"
+  tar -xzf "$TMP/maven.tar.gz" -C "$MVN_DISTS"
+  rm -rf "$TMP"
+fi
+
+exec "$MVN_HOME/bin/mvn" -f "$DIR/pom.xml" "$@"

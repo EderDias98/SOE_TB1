@@ -262,3 +262,105 @@ SOE_TB1/
 - **Garantias de entrega:** o produtor primitivo usa `acks=1`, priorizando vazão. O `min.insync.replicas=2` só tem efeito com `acks=all`, que é usado apenas no produtor de alertas derivados. Os consumidores usam auto-commit, o que dá semântica *at-least-once* aproximada.
 - **Comunicação consumidor → dashboard por arquivo:** é simples e suficiente para o trabalho, mas o arquivo é reescrito inteiro a cada alerta. O dashboard pode ler um arquivo em escrita. Nesse caso, ele trata a exceção e mostra a lista vazia naquele ciclo.
 - Algumas mensagens dos dashboards citam nomes de scripts ligeiramente diferentes dos reais (ex.: `consumidor_volatilidade.py` em vez de `consumidor_volatidade.py`, `consumidor_alertas.py` em vez de `consumidor_eventos_compostos.py`).
+
+---
+
+# Etapa 2: CEP com Kafka Streams + aplicação web
+
+A etapa 2 mantém o produtor Python e o cluster Kafka da etapa 1 e acrescenta:
+
+- **`streams-app/`**: aplicação Java 21 / Spring Boot com as topologias **Kafka Streams** (o evento composto da etapa 1 e 3 situações novas), uma **API REST** que lê os state stores (*Interactive Queries*) e um **WebSocket** (STOMP) que envia alertas e preços ao vivo.
+- **`frontend/`**: front-end React + Vite com cotações ao vivo, gráfico de candles, feed de alertas e a linha do tempo da Álgebra de Allen.
+- **`testes/demo.py`**: cenários determinísticos que disparam cada regra, para a apresentação.
+
+O planejamento e os contratos (tópicos, formato dos eventos, stores) estão em [`tasks/`](../tasks/00-visao-geral.md).
+
+## Arquitetura
+
+```
+ Binance ─► produtor_01 (Python) ─► eventos-crypto-primitivos
+                                          │
+            ┌─────────────────────────────┴───────────────────────────────┐
+            │ streams-app  (Spring Boot + Kafka Streams, exactly_once_v2) │
+            │                                                             │
+            │  UltimoPreco ─► store-ultimo-preco        Candles ─► store-candles-1m
+            │  EventoComposto ─► eventos-crypto-spikes ─► ContagioAllen ─► eventos-crypto-intervalos
+            │        │                                        │                      │
+            │        └──────────────► eventos-crypto-alertas ◄┴── PumpDump, Divergencia
+            │        └──► eventos-crypto-derivados (dashboard :8504 da etapa 1 continua funcionando)
+            │                                                             │
+            │  API REST /api/* (Interactive Queries)   WebSocket /ws (STOMP)│
+            └──────────────────────────────┬──────────────────────────────┘
+                                           │ HTTP / WebSocket (proxy do Vite)
+                               frontend React  http://localhost:5173
+```
+
+## Topologias
+
+| Classe (`topologia/`) | Situação | Operações da DSL | Saída |
+|---|---|---|---|
+| `EventoCompostoTopologia` | **Evento composto da etapa 1**: spike individual (\|ΔP%\| ≥ 0,05% em 30 s) e ≥ 2 moedas com spike em 120 s, com cooldown de 30 s | `filter`, `map`, `selectKey`; `SlidingWindows` 30 s, `TimeWindows` hopping 120 s/10 s, `aggregate`, `processValues` com state store (limitador e cooldown) | `eventos-crypto-spikes`, `eventos-crypto-alertas`, `eventos-crypto-derivados` |
+| `ContagioAllenTopologia` | **A. Contágio de volatilidade**: cada sessão de spikes vira um intervalo; o intervalo do BTC é comparado aos das outras moedas pela **Álgebra de Allen** (13 relações) | `SessionWindows` (15 s de inatividade), `suppress(untilWindowCloses)`, `join` stream-stream (2 min), `selectKey`, `aggregate` | `eventos-crypto-intervalos`, `eventos-crypto-alertas` |
+| `PumpDumpTopologia` | **B. Pump & Dump**: Z-Score ≥ +2,5 seguido de Z-Score ≤ −2,5 na mesma moeda em até 5 min (sequência; relação de Allen `BEFORE`) | `aggregate` (janela móvel por evento de 60 s), `mapValues`, `toTable`, `filter`, `processValues` com store do pump pendente | `eventos-crypto-alertas`, `store-zscore` |
+| `DivergenciaTopologia` | **C. Divergência BTC × ETH**: na mesma janela de 10 s, uma sobe e a outra cai (≥ 0,05% cada; relação de Allen `EQUALS` entre as janelas) | `TimeWindows` tumbling 10 s, `suppress`, `repartition`, `join` stream-stream | `eventos-crypto-alertas` |
+| `UltimoPrecoTopologia`, `CandlesTopologia` | Dados para a interface | `toTable`; `TimeWindows` tumbling 1 min | `store-ultimo-preco`, `store-candles-1m` |
+
+As regras ficam em classes puras em `dominio/` (`AllenAlgebra`, `ContagioAllen`, `DetectorPumpDump`, `Divergencia`, `EstatisticaJanela`), testadas sem Kafka. As topologias são testadas com `TopologyTestDriver` (`./mvnw test`, 29 testes).
+
+**Interpretação das relações de Allen na situação A** (BTC × outra moeda):
+
+| Relação | Leitura | Severidade |
+|---|---|---|
+| `MEETS`, `OVERLAPS` | o BTC puxou a outra moeda | ATENCAO |
+| `CONTAINS` | contágio sistêmico (a volatilidade da outra moeda ocorreu inteira durante a do BTC) | CRITICO |
+| `EQUALS`, `STARTS`, `STARTED_BY`, `FINISHES`, `FINISHED_BY` | movimento simultâneo | CRITICO |
+| `DURING`, `OVERLAPPED_BY`, `MET_BY` | a outra moeda se moveu antes (notícia própria?) | INFO |
+| `BEFORE`, `AFTER` | eventos isolados | sem alerta |
+
+### Decisões de projeto
+
+- **Tempo de evento:** o `TimestampPayloadExtractor` usa o campo `timestamp` do payload (gerado no produtor), e não o horário de chegada.
+- **Fonte única:** o Kafka Streams não permite registrar o mesmo tópico duas vezes, por isso todas as topologias recebem o mesmo `KStream` de cotações (`FonteCotacoes`).
+- **Batidas no tópico de spikes:** no Kafka Streams o tempo só avança quando chegam eventos. Como spikes são raros, a session window da situação A poderia demorar minutos para fechar. O `BatidaSpikes` publica a cada 2 s uma "batida" (chave `__BATIDA__`) em cada partição do tópico de spikes; ela avança o tempo e é descartada depois do `suppress`.
+- **Sem cache nos stores** (`statestore.cache.max.bytes=0`): cada atualização das agregações segue adiante na hora, o que as regras CEP precisam.
+- **`exactly_once_v2`:** cada cotação afeta os stores e os tópicos de saída exatamente uma vez. Os stores têm changelog replicado (RF=3): se a aplicação cair, o estado das janelas é restaurado. **Isso resolve a limitação da etapa 1**, em que as janelas ficavam só na RAM.
+- **Estresse em uma partição:** `selectKey("MERCADO")` concentra os spikes numa chave, pelo mesmo motivo do processo único da etapa 1 (o estado é global entre moedas), agora explícito na topologia (tópico de repartition `estresse-mercado`).
+
+## API e WebSocket (`streams-app`, porta 8080)
+
+| Rota | Conteúdo |
+|---|---|
+| `GET /api/saude` | estado do Kafka Streams (200 quando `RUNNING`) |
+| `GET /api/moedas` | última cotação de cada moeda |
+| `GET /api/moedas/{m}/candles?minutos=60` | candles OHLC de 1 min |
+| `GET /api/moedas/{m}/zscore`, `GET /api/zscore` | μ, σ e Z-Score atuais |
+| `GET /api/intervalos?desde=<ts>` | intervalos de volatilidade (Gantt) |
+| `GET /api/alertas?limite=100` | alertas recentes |
+| WebSocket `/ws` (STOMP) | `/topic/alertas`, `/topic/intervalos`, `/topic/precos` (1 envio/s) |
+
+## Como executar a etapa 2
+
+Pré-requisitos: Docker, Python 3.10+, **Java 21** (ex.: `winget install EclipseAdoptium.Temurin.21.JDK`) e **Node.js 20+**. O Maven não precisa estar instalado: o `mvnw` baixa o Maven na primeira execução.
+
+```bash
+python -m venv .venv && .venv\Scripts\activate     # Linux/mac: source .venv/bin/activate
+pip install -r requirements.txt
+
+python executar_projeto.py            # produtor real + streams-app + front-end
+python executar_projeto.py --demo     # sem o produtor da Binance, para os cenários de demo
+python executar_projeto.py --com-etapa1   # inclui também os consumidores/dashboards da etapa 1
+python executar_projeto.py --etapa1       # só a etapa 1
+```
+
+Abra **http://localhost:5173**. Para provocar cada alerta (de preferência com `--demo`, e esperando ~1 min entre cenários que usam BTC/ETH):
+
+```bash
+python testes/demo.py estresse      # ~20 s
+python testes/demo.py pumpdump      # ~30 s
+python testes/demo.py divergencia   # ~25 s
+python testes/demo.py contagio      # ~110 s (o alerta sai ~20 s depois do último spike)
+```
+
+Testes do Kafka Streams: `cd streams-app && ./mvnw test` (Windows: `mvnw.cmd test`).
+
+> **Windows com Smart App Control:** nesta máquina a DLL do `confluent-kafka` foi bloqueada no Python 3.14, mas carrega no Python 3.15. Se aparecer `DLL load failed ... política de Controle de Aplicativo`, recrie a `.venv` com `py -3.15 -m venv .venv`.

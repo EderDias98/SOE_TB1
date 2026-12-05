@@ -3,5 +3,6 @@ requests
 streamlit
 # No Windows, a 3.0.6 tem a DLL bloqueada pelo Smart App Control; a 3.0.5 carrega normalmente.
 # Nos outros sistemas não há esse problema, e fixar a versão quebraria em Python < 3.11 (pandas 3 exige 3.11+).
-pandas==3.0.5; sys_platform == "win32"
-pandas; sys_platform != "win32"
+# No Python 3.15 não há wheel da 3.0.5, e a versão atual carrega normalmente.
+pandas==3.0.5; sys_platform == "win32" and python_version < "3.15"
+pandas; sys_platform != "win32" or python_version >= "3.15"
