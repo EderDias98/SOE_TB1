@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """
 Orquestrador: sobe o cluster Kafka e os serviços do projeto com um único comando.
 
@@ -5,6 +6,9 @@ Orquestrador: sobe o cluster Kafka e os serviços do projeto com um único coman
     python executar_projeto.py --demo        # etapa 2 sem o produtor da Binance (para rodar testes/demo.py)
     python executar_projeto.py --com-etapa1  # etapa 2 + consumidores e dashboards Streamlit da etapa 1
     python executar_projeto.py --etapa1      # só a etapa 1 (comportamento original)
+
+Na etapa 2, o Monitor Cripto é aberto automaticamente no navegador quando o front-end fica pronto.
+Use --sem-navegador para desativar essa abertura automática.
 """
 import os
 import sys
@@ -16,6 +20,7 @@ import argparse
 import threading
 import subprocess
 import urllib.request
+import webbrowser
 from pathlib import Path
 
 # Diretório raiz do projeto e arquivo de log
@@ -93,6 +98,7 @@ PRODUTOR = ("Produtor Crypto", "produtor_01/produtor_crypto.py", [PYTHON_EXEC])
 STREAMS_DIR = BASE_DIR / "streams-app"
 FRONTEND_DIR = BASE_DIR / "frontend"
 URL_SAUDE = "http://localhost:8080/api/saude"
+URL_FRONTEND = "http://localhost:5173"
 NO_WINDOWS = os.name == "nt"
 
 # Serviços efetivamente usados nesta execução (definidos em main() a partir dos argumentos)
@@ -296,7 +302,35 @@ def aguardar_streams_app(timeout_segundos=120):
     log("O streams-app não ficou pronto a tempo; veja os logs acima.", "WARN")
 
 
+def aguardar_frontend(timeout_segundos=60):
+    """Espera o Vite responder em http://localhost:5173 antes de abrir o navegador."""
+    log(f"Aguardando o front-end responder em {URL_FRONTEND}...")
+    inicio = time.time()
+    while time.time() - inicio < timeout_segundos:
+        try:
+            with urllib.request.urlopen(URL_FRONTEND, timeout=2) as resposta:
+                if resposta.status == 200:
+                    log("Front-end pronto.", "SUCCESS")
+                    return True
+        except Exception:
+            pass
+        time.sleep(1)
+    log("O front-end não respondeu a tempo; abrindo o navegador mesmo assim.", "WARN")
+    return False
+
+
+def abrir_navegador():
+    """Abre o Monitor Cripto no navegador padrão do sistema."""
+    log(f"Abrindo o Monitor Cripto no navegador: {URL_FRONTEND}")
+    try:
+        if not webbrowser.open(URL_FRONTEND, new=2):
+            log(f"Não foi possível abrir o navegador automaticamente. Acesse: {URL_FRONTEND}", "WARN")
+    except Exception as erro:
+        log(f"Falha ao abrir o navegador ({erro}). Acesse manualmente: {URL_FRONTEND}", "WARN")
+
+
 def iniciar_etapa2():
+    """Compila/inicia o streams-app e o front-end. Devolve True se o front-end foi iniciado."""
     java = localizar_java()
     jar = compilar_streams_app()
     iniciar_processo("streams-app (Kafka Streams + API :8080)", [java, "-jar", str(jar)], STREAMS_DIR)
@@ -305,11 +339,12 @@ def iniciar_etapa2():
     npm = shutil.which("npm.cmd" if NO_WINDOWS else "npm")
     if not npm:
         log("npm não encontrado: o front-end não será iniciado (instale o Node.js).", "WARN")
-        return
+        return False
     if not (FRONTEND_DIR / "node_modules").exists():
         log("Instalando dependências do front-end (npm install)...")
         subprocess.run([npm, "install", "--no-audit", "--no-fund"], cwd=FRONTEND_DIR, check=True)
     iniciar_processo("Front-end React (http://localhost:5173)", [npm, "run", "dev"], FRONTEND_DIR)
+    return True
 
 
 def encerrar_tudo(signal_received=None, frame=None):
@@ -354,6 +389,7 @@ def main():
     grupo.add_argument("--etapa1", action="store_true", help="só a etapa 1 (consumidores Python + Streamlit)")
     grupo.add_argument("--com-etapa1", action="store_true", help="etapa 2 + consumidores e dashboards da etapa 1")
     parser.add_argument("--demo", action="store_true", help="não inicia o produtor da Binance (use testes/demo.py)")
+    parser.add_argument("--sem-navegador", action="store_true", help="não abre o Monitor Cripto automaticamente no navegador")
     args = parser.parse_args()
 
     etapa2 = not args.etapa1
@@ -371,9 +407,10 @@ def main():
     configurar_topicos_kafka()
 
     log("Iniciando serviços da aplicação em segundo plano...")
+    frontend_iniciado = False
     if etapa2:
         # o streams-app sobe antes do produtor: as fontes do Kafka Streams começam do fim do tópico (latest)
-        iniciar_etapa2()
+        frontend_iniciado = iniciar_etapa2()
     iniciar_servicos(SERVICOS)
     log("Todos os serviços foram disparados com sucesso!", "SUCCESS")
 
@@ -384,6 +421,10 @@ def main():
         log("Modo demo: rode `python testes/demo.py estresse|pumpdump|divergencia|contagio`", "SUCCESS")
     log("SISTEMA EM EXECUÇÃO CONTINUA! Pressione Ctrl+C para encerrar tudo.", "SUCCESS")
     print("=" * 70 + "\n")
+
+    if etapa2 and frontend_iniciado and not args.sem_navegador:
+        aguardar_frontend()
+        abrir_navegador()
 
     try:
         while True:

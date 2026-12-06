@@ -352,7 +352,7 @@ python executar_projeto.py --com-etapa1   # inclui também os consumidores/dashb
 python executar_projeto.py --etapa1       # só a etapa 1
 ```
 
-Abra **http://localhost:5173**. Para provocar cada alerta (de preferência com `--demo`, e esperando ~1 min entre cenários que usam BTC/ETH):
+O Monitor Cripto é aberto automaticamente no navegador em **http://localhost:5173** quando o front-end fica pronto (use `--sem-navegador` para desativar). Para provocar cada alerta (de preferência com `--demo`, e esperando ~1 min entre cenários que usam BTC/ETH):
 
 ```bash
 python testes/demo.py estresse      # ~20 s
