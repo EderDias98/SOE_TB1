@@ -1,0 +1,36 @@
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# ---------- Saídas geradas ao rodar o projeto ----------
+# log do executar_projeto.py
+saida.txt
+*.log
+# arquivos que os consumidores da etapa 1 escrevem para os dashboards
+consumidor_01/spikes_volatilidade.json
+consumidor_02/cruzamento_medias.json
+consumidor_03/anomalias_zscore.json
+consumidor_04/alertas.json
+# backup criado por testes/configurar_moedas.py
+produtor_01/moedas_original.json
+
+# ---------- Java (streams-app) ----------
+streams-app/target/
+
+# ---------- Front-end (React) ----------
+frontend/node_modules/
+frontend/dist/
+
+# ---------- IDEs e ferramentas ----------
+.idea/
+.vscode/
+*.iml
+.claude/
+
+# ---------- Sistema operacional ----------
+.DS_Store
+Thumbs.db
+desktop.ini
