@@ -34,3 +34,7 @@ frontend/dist/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# ---------- Arquivos pdf ----------
+*.pdf
+Monitor-Cripto-Simples.pptx
