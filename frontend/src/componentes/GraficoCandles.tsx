@@ -87,7 +87,9 @@ export default function GraficoCandles({ moeda, moedas, aoTrocarMoeda, alertas }
         close: c.fechamento,
       })),
     )
-    if (candles.length > 0 && candles.length < 3) grafico.current?.timeScale().fitContent()
+    // Não usa fitContent(): com poucos candles ele aumenta tanto o espaçamento entre barras
+    // que uma única vela ocupa a largura inteira (o "bloco" vermelho). O autoscroll padrão
+    // mantém a escala normal e acompanha os candles mais recentes.
   }, [candles])
 
   useEffect(() => {
